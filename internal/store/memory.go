@@ -371,6 +371,12 @@ func (s *MemoryStore) UpsertReadRecord(ctx context.Context, rr model.ReadRecord)
 		s.readIdx[key] = rr
 		s.mu.Unlock()
 		if err := s.afterWrite(); err != nil {
+			// 持久化失败：回滚内存到更新前的状态，保证内存与持久化结果一致，
+			// 避免出现"内存已读、磁盘未读"的半成品状态。
+			s.mu.Lock()
+			s.reads[existing.ID] = existing
+			s.readIdx[key] = existing
+			s.mu.Unlock()
 			return model.ReadRecord{}, err
 		}
 		return rr, nil
@@ -382,6 +388,11 @@ func (s *MemoryStore) UpsertReadRecord(ctx context.Context, rr model.ReadRecord)
 	s.readIdx[key] = rr
 	s.mu.Unlock()
 	if err := s.afterWrite(); err != nil {
+		// 持久化失败：回滚内存，移除新建的阅读记录，保持内存与持久化一致。
+		s.mu.Lock()
+		delete(s.reads, rr.ID)
+		delete(s.readIdx, key)
+		s.mu.Unlock()
 		return model.ReadRecord{}, err
 	}
 	return rr, nil

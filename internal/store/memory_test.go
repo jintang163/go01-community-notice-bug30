@@ -189,6 +189,66 @@ func TestUpsertReadRecordIdempotent(t *testing.T) {
 	}
 }
 
+// TestUpsertReadRecordRollbackOnPersistFailure 验证持久化失败时内存回滚：
+// 新建场景与更新场景都不得留下"内存已读、磁盘未读"的半成品状态。
+func TestUpsertReadRecordRollbackOnPersistFailure(t *testing.T) {
+	ctx := context.Background()
+
+	// 场景一：新建阅读记录时持久化失败。
+	t.Run("insert rollback", func(t *testing.T) {
+		s, fc, _ := newTestStore()
+		// 种子数据阶段 persistHook 为 nil，保证建用户/通知成功。
+		admin := mustCreateUser(t, s, "admin", model.RoleAdmin)
+		res := mustCreateUser(t, s, "res1", model.RoleResident)
+		n, _ := s.CreateNotice(ctx, model.Notice{Title: "t", Content: "c", Status: model.StatusPublished, AuthorID: admin.ID})
+		fc.Advance(time.Second)
+
+		// 仅在 UpsertReadRecord 时让持久化失败。
+		s.SetPersistHook(func() error { return fmt.Errorf("disk full") })
+		_, err := s.UpsertReadRecord(ctx, model.ReadRecord{UserID: res.ID, NoticeID: n.ID})
+		if err == nil {
+			t.Fatal("expected upsert to fail when persistence fails")
+		}
+		// 内存中不应残留阅读记录。
+		if _, err := s.GetReadRecord(ctx, res.ID, n.ID); !model.IsNotFound(err) {
+			t.Fatalf("expected no in-memory read record after rollback, got %v", err)
+		}
+		if c, _ := s.CountReadRecordsByNotice(ctx, n.ID); c != 0 {
+			t.Fatalf("expected 0 read records after rollback, got %d", c)
+		}
+	})
+
+	// 场景二：更新已有阅读记录时持久化失败，应回滚到旧 ReadAt。
+	t.Run("update rollback", func(t *testing.T) {
+		s, fc, _ := newTestStore()
+		// 先正常写入一条阅读记录（persistHook 为 nil，不落盘但内存成功）。
+		admin := mustCreateUser(t, s, "admin", model.RoleAdmin)
+		res := mustCreateUser(t, s, "res1", model.RoleResident)
+		n, _ := s.CreateNotice(ctx, model.Notice{Title: "t", Content: "c", Status: model.StatusPublished, AuthorID: admin.ID})
+		fc.Advance(time.Second)
+		orig, err := s.UpsertReadRecord(ctx, model.ReadRecord{UserID: res.ID, NoticeID: n.ID})
+		if err != nil {
+			t.Fatalf("seed read record: %v", err)
+		}
+
+		// 后续更新时持久化失败。
+		s.SetPersistHook(func() error { return fmt.Errorf("disk full") })
+		fc.Advance(time.Minute)
+		_, err = s.UpsertReadRecord(ctx, model.ReadRecord{UserID: res.ID, NoticeID: n.ID})
+		if err == nil {
+			t.Fatal("expected upsert to fail when persistence fails")
+		}
+		// 内存应回滚到旧记录（ReadAt 不变）。
+		got, err := s.GetReadRecord(ctx, res.ID, n.ID)
+		if err != nil {
+			t.Fatalf("expected original record to remain, got %v", err)
+		}
+		if !got.ReadAt.Equal(orig.ReadAt) {
+			t.Errorf("expected ReadAt rollback to %v, got %v", orig.ReadAt, got.ReadAt)
+		}
+	})
+}
+
 func TestListNoticeOrdering(t *testing.T) {
 	s, fc, _ := newTestStore()
 	ctx := context.Background()

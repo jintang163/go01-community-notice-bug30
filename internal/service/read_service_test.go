@@ -226,6 +226,43 @@ func TestViewDetailReportsReadPersistenceFailure(t *testing.T) {
 	}
 }
 
+// TestMarkReadFailureLeavesNoHalfBakedReadState 模拟"内存已写入但持久化失败"：
+// 标记已读返回错误后，同进程再次查询必须仍为未读（内存回滚），
+// 底层存储中也不得残留阅读记录（重启后状态一致）。
+func TestMarkReadFailureLeavesNoHalfBakedReadState(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	n := env.createPublishedNotice(t, "持久化故障通知")
+
+	// 让 MemoryStore 的持久化钩子失败：UpsertReadRecord 会先写入内存、
+	// 再触发 afterWrite 落盘；落盘失败必须回滚内存，避免半成品状态。
+	env.store.SetPersistHook(func() error { return fmt.Errorf("read persistence unavailable") })
+
+	if err := env.svc.Read.MarkRead(ctx, env.resident.ID, n.ID); err == nil {
+		t.Fatal("expected MarkRead to report persistence failure")
+	}
+	// 同进程再次查询：不得显示已读（无半成品）。
+	read, err := env.svc.Read.IsRead(ctx, env.resident.ID, n.ID)
+	if err != nil {
+		t.Fatalf("IsRead after failed mark: %v", err)
+	}
+	if read {
+		t.Fatal("expected unread after failed MarkRead (memory must not hold half-baked read)")
+	}
+	// 底层存储也不得残留阅读记录（重启后状态一致）。
+	if _, err := env.store.GetReadRecord(ctx, env.resident.ID, n.ID); !model.IsNotFound(err) {
+		t.Fatalf("expected no read record after failed MarkRead, got %v", err)
+	}
+	// 未读数量不得因失败标记而减少。
+	unread, _, err := env.svc.Read.UnreadCount(ctx, env.resident.ID)
+	if err != nil {
+		t.Fatalf("unread count: %v", err)
+	}
+	if unread != 1 {
+		t.Errorf("expected 1 unread, got %d", unread)
+	}
+}
+
 // TestDraftInvisibleToResident 草稿对居民不可见（404）。
 func TestDraftInvisibleToResident(t *testing.T) {
 	env := newTestEnv(t)
